@@ -1,0 +1,395 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>AirDrop (FastAPI prototype)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Arial; max-width:900px; margin:20px auto; }
+    .peer { padding:8px; border:1px solid #ddd; margin:6px 0; }
+    .log { font-family: monospace; white-space:pre-wrap; background:#f4f4f4; padding:8px; height:200px; overflow:auto;}
+    button { padding:8px 12px; margin:6px; }
+  </style>
+</head>
+<body>
+  <h1>AirDrop — FastAPI transport (demo)</h1>
+
+  <div>
+    <label>Your client id: <input id="clientId" value="client-{{Math.floor(Math.random()*10000)}}" /></label>
+    <button id="connectBtn">Connect & Register</button>
+    <span id="obsIp"></span>
+  </div>
+
+  <hr/>
+  <div>
+    <button id="listBtn">List Peers</button>
+    <div id="peers"></div>
+  </div>
+
+  <hr/>
+  <div>
+    <h3>Send a file</h3>
+    <input type="file" id="fileInput" />
+    <label>To (client id): <input id="toId" /></label>
+    <button id="sendFileBtn">Send File (Encrypted & Chunked)</button>
+    <div>Progress: <progress id="progress" max="100" value="0"></progress></div>
+  </div>
+
+  <hr/>
+  <div>
+    <h3>Live record & stream (microphone) — encrypted</h3>
+    <label>To (client id): <input id="toStreamId" /></label>
+    <button id="startRec">Start Recording & Stream</button>
+    <button id="stopRec">Stop</button>
+  </div>
+
+  <hr/>
+  <h3>Received files / streams</h3>
+  <div id="received"></div>
+
+  <hr/>
+  <h3>Log</h3>
+  <div class="log" id="log"></div>
+
+<script>
+const serverBase = location.origin; // assumes same host or proxy
+let ws = null;
+let clientId = null;
+let myPrivateKey = null;
+let myPublicJwk = null;
+let observed_ip = null;
+const peersPublic = {}; // client_id -> jwk
+
+function log(...args){ document.getElementById('log').textContent += args.join(' ') + '\n'; }
+
+async function generateKeys() {
+  const keyPair = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveKey"]
+  );
+  myPrivateKey = keyPair.privateKey;
+  const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  myPublicJwk = pubJwk;
+  return pubJwk;
+}
+
+async function importPublicJwk(jwk) {
+  return await crypto.subtle.importKey("jwk", jwk, { name: "ECDH", namedCurve: "P-256" }, true, []);
+}
+
+async function deriveSharedKey(theirJwk) {
+  const theirKey = await importPublicJwk(theirJwk);
+  const derived = await crypto.subtle.deriveKey(
+    { name: "ECDH", public: theirKey },
+    myPrivateKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  return derived;
+}
+
+// AES-GCM helpers
+function randomIv(){ return crypto.getRandomValues(new Uint8Array(12)); }
+
+async function aesEncrypt(key, plainBuf) {
+  const iv = randomIv();
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainBuf);
+  // return iv + ciphertext
+  const combined = new Uint8Array(iv.byteLength + ct.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(ct), iv.byteLength);
+  return combined.buffer;
+}
+
+async function aesDecrypt(key, combinedBuf) {
+  const view = new Uint8Array(combinedBuf);
+  const iv = view.slice(0, 12);
+  const ct = view.slice(12);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  return plain; // ArrayBuffer
+}
+
+// helpers to compute SHA-256 hex
+async function sha256Hex(buf) {
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+
+/* --- WebSocket connect & register --- */
+document.getElementById('connectBtn').addEventListener('click', async () => {
+  clientId = document.getElementById('clientId').value || ('client-' + Math.floor(Math.random()*10000));
+  // generate ECDH keypair
+  const pub = await generateKeys();
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss':'ws') + '://' + location.host + '/ws');
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    // send register
+    ws.send(JSON.stringify({ type: 'register', client_id: clientId, public_key: pub }));
+    log('WS connected, registered as', clientId);
+  };
+  ws.onmessage = async (evt) => {
+    if (typeof evt.data === 'string') {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === 'registered') {
+        observed_ip = msg.observed_ip;
+        document.getElementById('obsIp').textContent = 'Observed IP: ' + observed_ip;
+        log('Registered; observed IP:', observed_ip);
+      } else if (msg.type === 'clients') {
+        updatePeersList(msg.clients);
+      } else {
+        log('WS text:', JSON.stringify(msg));
+      }
+    } else {
+      // arraybuffer => envelope + boundary + encrypted blob (server forwarded)
+      const arr = new Uint8Array(evt.data);
+      const sentinel = new TextEncoder().encode("\n--AIRDROP-BOUNDARY--\n");
+      // find sentinel index
+      let i = -1;
+      for (let idx = 0; idx + sentinel.length <= arr.length; idx++){
+        let match = true;
+        for (let j=0;j<sentinel.length;j++){
+          if (arr[idx+j] !== sentinel[j]) { match=false; break; }
+        }
+        if (match){ i = idx; break; }
+      }
+      if (i < 0) {
+        log('No boundary found in payload; ignoring.');
+        return;
+      }
+      const headerBytes = arr.slice(0, i);
+      const bodyBytes = arr.slice(i + sentinel.length);
+      const headerText = new TextDecoder().decode(headerBytes);
+      let envelope = {};
+      try { envelope = JSON.parse(headerText); } catch(e){ log('bad envelope json', e); return; }
+      log('Received envelope:', envelope);
+      // We need to locate sender public key (we can request via HTTP if not cached)
+      const sender = envelope.from;
+      if (!peersPublic[sender]) {
+        // try fetching
+        try {
+          const resp = await fetch('/pubkey/' + sender);
+          if (resp.ok) {
+            const j = await resp.json();
+            peersPublic[sender] = j.public_key;
+            log('fetched public key for', sender);
+          } else {
+            log('no pubkey for sender', sender);
+            return;
+          }
+        } catch(err){ log('fetch pubkey failed', err); return; }
+      }
+      // now derive shared key
+      const shared = await deriveSharedKey(peersPublic[sender]);
+      // decrypt body
+      try {
+        const plain = await aesDecrypt(shared, bodyBytes.buffer);
+        // plain is expected to be a packed object: first chunk may be JSON metadata + delimiter + binary file chunk
+        // We defined that sender encrypted a JSON wrapper {meta: {...}, chunk_index: N, total: M, data: base64}
+        // To keep it simple, sender used a compact format: JSON string + '\n--CHUNK--\n' + raw bytes.
+        const plainArr = new Uint8Array(plain);
+        // find CHUNK boundary
+        const chSentinel = new TextEncoder().encode("\n--CHUNK--\n");
+        let k = -1;
+        for (let idx = 0; idx + chSentinel.length <= plainArr.length; idx++){
+          let match = true;
+          for (let j=0;j<chSentinel.length;j++){
+            if (plainArr[idx+j] !== chSentinel[j]) { match=false; break; }
+          }
+          if (match){ k = idx; break; }
+        }
+        if (k < 0) { log('no chunk boundary; maybe control message'); return; }
+        const metaBytes = plainArr.slice(0, k);
+        const chunkBytes = plainArr.slice(k + chSentinel.length);
+        const metaText = new TextDecoder().decode(metaBytes);
+        const meta = JSON.parse(metaText);
+        log('Received chunk for transfer', meta.transfer_id, 'chunk', meta.chunk_index, 'of', meta.total_chunks, 'filename', meta.filename);
+        // store chunk in memory (simple)
+        window._received = window._received || {};
+        const r = window._received[meta.transfer_id] || {meta:meta, parts:[]};
+        r.parts[meta.chunk_index] = chunkBytes; // Uint8Array
+        window._received[meta.transfer_id] = r;
+        // if complete:
+        if (r.parts.filter(Boolean).length === meta.total_chunks) {
+          // join
+          let totalLen = r.parts.reduce((s,p)=>s+(p? p.length:0), 0);
+          const joined = new Uint8Array(totalLen);
+          let offset = 0;
+          for (let p of r.parts){
+            joined.set(p, offset); offset += p.length;
+          }
+          // verify checksum? skipping heavy checks here
+          const blob = new Blob([joined], {type: meta.content_type || 'application/octet-stream'});
+          const url = URL.createObjectURL(blob);
+          const container = document.getElementById('received');
+          const el = document.createElement('div');
+          el.className = 'peer';
+          el.innerHTML = `<strong>${meta.filename}</strong> (${meta.filesize} bytes) from ${meta.sender_client_id}
+                          <div><a href="${url}" download="${meta.filename}">Download</a></div>`;
+          // if media, show preview
+          if (meta.content_type && meta.content_type.startsWith('image/')) {
+            const img = document.createElement('img'); img.src = url; img.style.maxWidth='400px';
+            el.appendChild(img);
+          } else if (meta.content_type && meta.content_type.startsWith('audio/')) {
+            const a = document.createElement('audio'); a.controls=true; a.src=url; el.appendChild(a);
+          } else if (meta.content_type && meta.content_type.startsWith('video/')) {
+            const v = document.createElement('video'); v.controls=true; v.src=url; v.style.maxWidth='500px';
+            el.appendChild(v);
+          }
+          container.appendChild(el);
+          delete window._received[meta.transfer_id];
+          log('Assembled file', meta.filename);
+        } else {
+          log('Stored chunk', meta.chunk_index);
+        }
+
+      } catch (e) {
+        log('decrypt or assembly failed', e);
+      }
+    }
+  };
+
+  ws.onclose = () => { log('ws closed'); };
+});
+
+/* --- Peer list --- */
+document.getElementById('listBtn').addEventListener('click', async () => {
+  if (!ws) return alert('connect first');
+  ws.send(JSON.stringify({type:'list'}));
+});
+
+/* --- Send file --- */
+document.getElementById('sendFileBtn').addEventListener('click', async () => {
+  const fileInput = document.getElementById('fileInput');
+  const file = fileInput.files[0];
+  if (!file) return alert('pick a file');
+  const toId = document.getElementById('toId').value.trim();
+  if (!toId) return alert('enter recipient id');
+
+  // fetch recipient pubkey
+  let theirJwk = peersPublic[toId];
+  if (!theirJwk) {
+    const resp = await fetch('/pubkey/' + toId);
+    if (!resp.ok) return alert('recipient not found');
+    const j = await resp.json();
+    theirJwk = j.public_key;
+    peersPublic[toId] = theirJwk;
+  }
+  // derive shared key
+  const sharedKey = await deriveSharedKey(theirJwk);
+
+  // read full file, compute checksum
+  const buf = await file.arrayBuffer();
+  const checksum = await sha256Hex(buf);
+
+  // chunking params
+  const CHUNK = 256 * 1024; // 256KB
+  const total = Math.ceil(buf.byteLength / CHUNK);
+  const transfer_id = crypto.randomUUID();
+  // send each chunk encrypted as: AES-GCM( JSON(meta) + '\n--CHUNK--\n' + rawChunk )
+  for (let i=0; i<total; i++){
+    const start = i*CHUNK, end = Math.min(buf.byteLength, start+CHUNK);
+    const slice = buf.slice(start,end);
+    const meta = {
+      sender_client_id: clientId,
+      sender_name: clientId,
+      device_name: navigator.platform || 'browser',
+      os: navigator.userAgent,
+      app_version: 'airdrop-demo-0.1',
+      sender_ip: observed_ip,            // server-provided earlier
+      timestamp_utc: new Date().toISOString(),
+      transfer_id,
+      filename: file.name,
+      filesize: buf.byteLength,
+      content_type: file.type || 'application/octet-stream',
+      checksum_sha256: checksum,
+      priority: 'normal',
+      chunk_index: i,
+      total_chunks: total
+    };
+    const metaStr = JSON.stringify(meta);
+    // compose plain buffer: metaStr + boundary + raw slice
+    const enc = new TextEncoder();
+    const metaBytes = enc.encode(metaStr);
+    const chBoundary = enc.encode("\n--CHUNK--\n");
+    const plain = new Uint8Array(metaBytes.length + chBoundary.length + slice.byteLength);
+    plain.set(metaBytes, 0);
+    plain.set(chBoundary, metaBytes.length);
+    plain.set(new Uint8Array(slice), metaBytes.length + chBoundary.length);
+
+    // encrypt
+    const cipherBuf = await aesEncrypt(sharedKey, plain.buffer);
+
+    // POST to /transfer with headers X-To and X-From
+    const resp = await fetch('/transfer', {
+      method: 'POST',
+      headers: { 'X-To': toId, 'X-From': clientId },
+      body: cipherBuf
+    });
+    const j = await resp.json();
+    log('sent chunk', i, '->', j.status);
+    const progress = Math.round(((i+1)/total)*100);
+    document.getElementById('progress').value = progress;
+  }
+  alert('file sent (chunks posted).');
+});
+
+/* --- Recording & streaming (MediaRecorder) --- */
+let recorder = null;
+document.getElementById('startRec').addEventListener('click', async () => {
+  const toId = document.getElementById('toStreamId').value.trim();
+  if (!toId) return alert('enter to id');
+  // fetch peer pubkey
+  let theirJwk = peersPublic[toId];
+  if (!theirJwk) {
+    const resp = await fetch('/pubkey/' + toId);
+    if (!resp.ok) return alert('recipient not found');
+    const j = await resp.json(); theirJwk = j.public_key; peersPublic[toId] = theirJwk;
+  }
+  const sharedKey = await deriveSharedKey(theirJwk);
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+  recorder.ondataavailable = async (ev) => {
+    if (!ev.data || ev.data.size === 0) return;
+    const buf = await ev.data.arrayBuffer();
+    // metadata for this chunk
+    const meta = {
+      sender_client_id: clientId,
+      sender_name: clientId,
+      device_name: navigator.platform,
+      os: navigator.userAgent,
+      app_version: 'airdrop-demo-0.1',
+      sender_ip: observed_ip,
+      timestamp_utc: new Date().toISOString(),
+      transfer_id: crypto.randomUUID(),
+      filename: 'live-audio.webm',
+      filesize: buf.byteLength,
+      content_type: 'audio/webm',
+      checksum_sha256: await sha256Hex(buf),
+      priority: 'high',
+      chunk_index: 0,
+      total_chunks: 1,
+      live: true
+    };
+    const metaStr = JSON.stringify(meta);
+    const enc = new TextEncoder();
+    const metaBytes = enc.encode(metaStr);
+    const chBoundary = enc.encode("\n--CHUNK--\n");
+    const plain = new Uint8Array(metaBytes.length + chBoundary.length + buf.byteLength);
+    plain.set(metaBytes, 0);
+    plain.set(chBoundary, metaBytes.length);
+    plain.set(new Uint8Array(buf), metaBytes.length + chBoundary.length);
+
+    const cipherBuf = await aesEncrypt(sharedKey, plain.buffer);
+    await fetch('/transfer', { method:'POST', headers:{'X-To': toId, 'X-From': clientId}, body: cipherBuf });
+    log('stream chunk sent, size', buf.byteLength);
+  };
+  recorder.start(1000); // timeslice 1s
+  log('recorder started');
+});
+document.getElementById('stopRec').addEventListener('click', () => {
+  if (recorder) { recorder.stop(); recorder = null; log('recorder stopped'); }
+});
+</script>
+</body>
+</html>
